@@ -21,6 +21,7 @@
 
     <ItemGroup>
       <None Update="native\win-x64\*.dll"
+            Link="%(Filename)%(Extension)"
             CopyToOutputDirectory="PreserveNewest"
             CopyToPublishDirectory="PreserveNewest" />
     </ItemGroup>
