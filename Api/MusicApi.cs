@@ -15,7 +15,20 @@ public sealed class MusicApi : IDisposable
 {
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
 
-    private readonly HttpClient _http = new() { Timeout = Timeout.InfiniteTimeSpan };
+    // Disable the implicit cookie container: it is shared by every user, so Set-Cookie
+    // headers from one user's login would be replayed on everyone else's requests.
+    // Per-user cookies are attached explicitly in GetAsync instead.
+    private readonly HttpClient _http = new(new SocketsHttpHandler
+    {
+        UseCookies = false,
+        // Keep the audio cdn connections warm between songs; the default one minute
+        // idle timeout drops them during every track, forcing a new handshake each time.
+        PooledConnectionIdleTimeout = TimeSpan.FromMinutes(5),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10)
+    })
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
     private readonly AppConfig _config;
     private readonly UserSessionStore _sessions;
 

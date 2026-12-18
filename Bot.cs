@@ -66,7 +66,9 @@ public sealed class Bot : IAsyncDisposable
     {
         _client.Log += BotLog.HandleAsync;
         _client.Ready += OnReadyAsync;
-        _client.InteractionCreated += OnInteractionCreatedAsync;
+        // Off the gateway dispatch chain: commands that await the music api can take
+        // seconds, and their errors are already handled inside the handler.
+        _client.InteractionCreated += interaction => Task.Run(() => OnInteractionCreatedAsync(interaction));
 
         await _client.LoginAsync(TokenType.Bot, Config.BotToken);
         await _client.StartAsync();

@@ -11,7 +11,7 @@ public sealed partial class UserSessionStore
     private const string FileName = "UserCookie.txt";
 
     private readonly ConcurrentDictionary<ulong, string> _cookies = new();
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private int _writeRequested;
 
     public bool IsLoggedIn(ulong userId) => _cookies.ContainsKey(userId);
 
@@ -77,25 +77,36 @@ public sealed partial class UserSessionStore
     private void Persist()
     {
         // Fire and forget: callers are interaction handlers that must not wait on disk,
-        // and PersistAsync swallows its own failures.
-        _ = PersistAsync();
+        // and PersistLoopAsync swallows its own failures. A change that lands during a
+        // write only sets the flag again, so a burst of logins is written once or twice
+        // instead of once per change.
+        if (Interlocked.Exchange(ref _writeRequested, 1) == 0)
+        {
+            _ = PersistLoopAsync();
+        }
     }
 
-    private async Task PersistAsync()
+    private async Task PersistLoopAsync()
     {
-        await _writeLock.WaitAsync();
+        while (Interlocked.Exchange(ref _writeRequested, 0) == 1)
+        {
+            await PersistOnceAsync();
+        }
+    }
+
+    private async Task PersistOnceAsync()
+    {
         try
         {
-            var lines = _cookies.Select(entry => $"{entry.Key}={entry.Value}");
-            await File.WriteAllLinesAsync(FileName, lines);
+            var lines = _cookies.Select(entry => $"{entry.Key}={entry.Value}").ToArray();
+            var temp = FileName + ".tmp";
+            await File.WriteAllLinesAsync(temp, lines);
+            // Replace in one step so a crash mid-write cannot leave a truncated file.
+            File.Move(temp, FileName, overwrite: true);
         }
         catch (Exception e)
         {
             BotLog.Error($"保存登录凭证失败: {e.Message}");
-        }
-        finally
-        {
-            _writeLock.Release();
         }
     }
 

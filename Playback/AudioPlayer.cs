@@ -42,11 +42,15 @@ public sealed class AudioPlayer : IAsyncDisposable
     private readonly Bot _bot;
     private readonly MusicApi _api;
     private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _voiceConnectGate = new(1, 1);
     private readonly Queue<Music> _queue = new();
     private readonly SemaphoreSlim _wakeup = new(0, 1);
     private readonly CancellationTokenSource _shutdown = new();
 
     private Task? _worker;
+
+    /// <summary>In-flight voice connect started alongside a song download, if any.</summary>
+    private volatile Task<IAudioClient>? _pendingConnect;
 
     // Written by the worker, read by the Disconnected callback on a gateway thread.
     private volatile IAudioClient? _voice;
@@ -148,6 +152,20 @@ public sealed class AudioPlayer : IAsyncDisposable
             try
             {
                 await worker.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (Exception)
+            {
+                // Shutting down anyway.
+            }
+        }
+
+        // A connect started alongside a song may still be in flight when the worker
+        // stops; wait for it to settle before tearing the voice state down.
+        if (_pendingConnect is { } pending)
+        {
+            try
+            {
+                await pending.WaitAsync(VoiceConnectTimeout + TimeSpan.FromSeconds(1));
             }
             catch (Exception)
             {
@@ -269,8 +287,28 @@ public sealed class AudioPlayer : IAsyncDisposable
         _current = music;
 
         string? audioFile = null;
+        Task<IAudioClient>? connecting = null;
         try
         {
+            // Joining the voice channel does not depend on the song, so it runs alongside
+            // the api call and download instead of being paid for after the file is ready.
+            if (_bot.VoiceChannel is { } channel)
+            {
+                connecting = EnsureVoiceAsync(channel);
+                _pendingConnect = connecting;
+                _ = connecting.ContinueWith(
+                    t =>
+                    {
+                        // Observe a failure the playback path may never await, and wake the
+                        // worker so the idle timeout is re-evaluated against the real state.
+                        _ = t.Exception;
+                        Signal();
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+
             // Resolving the url stays outside the retry loops: a song that cannot be
             // played at all will not become playable by trying again.
             var streamUrl = await _api.GetSongStreamUrlAsync(music.Id, music.Owner, play.Token);
@@ -281,10 +319,12 @@ public sealed class AudioPlayer : IAsyncDisposable
             // (m4a/mp4) cannot be probed from a pipe at all.
             audioFile = await DownloadAsync(streamUrl, play.Token);
 
-            await SendToVoiceChannelAsync(embed: Embeds.NowPlaying(music));
+            // The notice is cosmetic: never let a discord rate limit sit in front of the
+            // audio starting.
+            _ = SendToVoiceChannelAsync(embed: Embeds.NowPlaying(music));
             RequestChannelStatus($"正在听 {music.Title}");
 
-            await StreamWithReconnectAsync(audioFile, play.Token);
+            await StreamWithReconnectAsync(audioFile, connecting, play.Token);
         }
         catch (OperationCanceledException)
         {
@@ -293,7 +333,7 @@ public sealed class AudioPlayer : IAsyncDisposable
         catch (Exception e)
         {
             BotLog.Error($"播放失败({music.DisplayName}): {e.Message}");
-            await SendToVoiceChannelAsync(embed: Embeds.PlayFailed(music, e.Message));
+            _ = SendToVoiceChannelAsync(embed: Embeds.PlayFailed(music, e.Message));
         }
         finally
         {
@@ -367,7 +407,7 @@ public sealed class AudioPlayer : IAsyncDisposable
             }
             else
             {
-                throw new IOException($"音频下载失败({(int)response.StatusCode})");
+                throw DownloadHttpError(response.StatusCode, $"音频下载失败({(int)response.StatusCode})");
             }
 
             var actual = new FileInfo(path).Length;
@@ -404,7 +444,7 @@ public sealed class AudioPlayer : IAsyncDisposable
 
     private static async Task<long> CopyResponseAsync(HttpResponseMessage response, string path, CancellationTokenSource stall, CancellationToken ct)
     {
-        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 16);
+        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, SegmentBufferSize, FileOptions.Asynchronous);
         await using var source = await response.Content.ReadAsStreamAsync(ct);
 
         var buffer = ArrayPool<byte>.Shared.Rent(SegmentBufferSize);
@@ -435,7 +475,7 @@ public sealed class AudioPlayer : IAsyncDisposable
             using var whole = await _api.OpenStreamAsync(streamUrl, ct: stall.Token);
             return whole.IsSuccessStatusCode
                 ? await CopyResponseAsync(whole, path, stall, ct)
-                : throw new IOException($"音频下载失败({(int)whole.StatusCode})");
+                : throw DownloadHttpError(whole.StatusCode, $"音频下载失败({(int)whole.StatusCode})");
         }
 
         var total = range.Length.Value;
@@ -464,7 +504,7 @@ public sealed class AudioPlayer : IAsyncDisposable
             for (var index = 0; index < workers; index++)
             {
                 var to = index == workers - 1 ? total : from + chunk;
-                pieces.Add(FetchSegmentAsync(streamUrl, handle, from, to, linked, stall, ct));
+                pieces.Add(FetchSegmentAsync(streamUrl, handle, from, to, linked, ct));
                 from = to;
             }
 
@@ -474,18 +514,22 @@ public sealed class AudioPlayer : IAsyncDisposable
         return total;
     }
 
-    private async Task FetchSegmentAsync(string streamUrl, SafeFileHandle handle, long from, long to, CancellationTokenSource linked, CancellationTokenSource stall, CancellationToken ct)
+    private async Task FetchSegmentAsync(string streamUrl, SafeFileHandle handle, long from, long to, CancellationTokenSource linked, CancellationToken ct)
     {
+        // Each piece watches its own connection, so a stalled piece is noticed instead
+        // of waiting on the shared deadline that healthy siblings keep pushing out.
+        using var segmentStall = CancellationTokenSource.CreateLinkedTokenSource(ct, linked.Token);
+        segmentStall.CancelAfter(DownloadStallTimeout);
         try
         {
-            using var response = await _api.OpenStreamAsync(streamUrl, from, to - 1, stall.Token);
+            using var response = await _api.OpenStreamAsync(streamUrl, from, to - 1, segmentStall.Token);
             if (response.StatusCode != HttpStatusCode.PartialContent)
             {
-                throw new IOException($"音频分片下载失败({(int)response.StatusCode})");
+                throw DownloadHttpError(response.StatusCode, $"音频分片下载失败({(int)response.StatusCode})");
             }
 
-            await using var source = await response.Content.ReadAsStreamAsync(ct);
-            var written = await CopyToFileAsync(source, handle, from, stall, ct);
+            await using var source = await response.Content.ReadAsStreamAsync(segmentStall.Token);
+            var written = await CopyToFileAsync(source, handle, from, segmentStall, segmentStall.Token);
             if (written != to - from)
             {
                 throw new IOException($"音频分片不完整({written}/{to - from})");
@@ -542,6 +586,16 @@ public sealed class AudioPlayer : IAsyncDisposable
         return Path.Combine(Path.GetTempPath(), $"cloudmusic-{Guid.NewGuid():N}{extension}");
     }
 
+    /// <summary>
+    /// Client errors other than a timeout or a rate limit will not get better by asking
+    /// again, so they are reported straight away instead of costing the retry delays.
+    /// </summary>
+    private static bool IsPermanentHttpError(HttpStatusCode status) =>
+        (int)status is >= 400 and < 500 and not 408 and not 429;
+
+    private static Exception DownloadHttpError(HttpStatusCode status, string message) =>
+        IsPermanentHttpError(status) ? new BotApiException(message) : new IOException(message);
+
     private static void DeleteAudioFile(string? path)
     {
         if (path is null)
@@ -563,13 +617,13 @@ public sealed class AudioPlayer : IAsyncDisposable
     /// Streams the song, rebuilding the voice connection when it drops instead of
     /// abandoning the song. Only the current song is retried, and only a few times.
     /// </summary>
-    private async Task StreamWithReconnectAsync(string audioPath, CancellationToken ct)
+    private async Task StreamWithReconnectAsync(string audioPath, Task<IAudioClient>? preconnect, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                await StreamOnceAsync(audioPath, ct);
+                await StreamOnceAsync(audioPath, attempt == 1 ? preconnect : null, ct);
                 return;
             }
             catch (OperationCanceledException)
@@ -586,14 +640,16 @@ public sealed class AudioPlayer : IAsyncDisposable
         }
     }
 
-    private async Task StreamOnceAsync(string audioPath, CancellationToken ct)
+    private async Task StreamOnceAsync(string audioPath, Task<IAudioClient>? preconnect, CancellationToken ct)
     {
         if (_bot.VoiceChannel is not { } channel)
         {
             throw new BotApiException("语音频道不可用");
         }
 
-        var voice = await EnsureVoiceAsync(channel);
+        var voice = preconnect is not null
+            ? await preconnect
+            : await EnsureVoiceAsync(channel);
         ct.ThrowIfCancellationRequested();
 
         // The pcm stream comes first: if the connection dies right here, no ffmpeg
@@ -705,21 +761,31 @@ public sealed class AudioPlayer : IAsyncDisposable
 
     private async Task<IAudioClient> EnsureVoiceAsync(SocketVoiceChannel channel)
     {
-        // ConnectionState alone is not enough: it can still read Connected for a
-        // moment after the socket is gone, which is why the callback sets _voiceLost.
-        if (!_voiceLost && _voice is { ConnectionState: ConnectionState.Connected } connected)
+        // Serialized because a preconnect from a skipped song may still be running when
+        // the next song asks for a connection; the second caller reuses the result.
+        await _voiceConnectGate.WaitAsync();
+        try
         {
-            return connected;
+            // ConnectionState alone is not enough: it can still read Connected for a
+            // moment after the socket is gone, which is why the callback sets _voiceLost.
+            if (!_voiceLost && _voice is { ConnectionState: ConnectionState.Connected } connected)
+            {
+                return connected;
+            }
+
+            await DisconnectVoiceAsync(reconnecting: true);
+
+            using var timeout = new CancellationTokenSource(VoiceConnectTimeout);
+            var voice = await channel.ConnectAsync().WaitAsync(timeout.Token);
+            voice.Disconnected += exception => OnVoiceDisconnected(voice, exception);
+            _voice = voice;
+            _voiceLost = false;
+            return voice;
         }
-
-        await DisconnectVoiceAsync(reconnecting: true);
-
-        using var timeout = new CancellationTokenSource(VoiceConnectTimeout);
-        var voice = await channel.ConnectAsync().WaitAsync(timeout.Token);
-        voice.Disconnected += exception => OnVoiceDisconnected(voice, exception);
-        _voice = voice;
-        _voiceLost = false;
-        return voice;
+        finally
+        {
+            _voiceConnectGate.Release();
+        }
     }
 
     private Task OnVoiceDisconnected(IAudioClient source, Exception? exception)
