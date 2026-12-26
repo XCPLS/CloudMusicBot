@@ -653,20 +653,51 @@ public sealed class AudioPlayer : IAsyncDisposable
         ct.ThrowIfCancellationRequested();
 
         // The pcm stream comes first: if the connection dies right here, no ffmpeg
-        // process is left running behind us.
-        await using var pcm = voice.CreatePCMStream(AudioApplication.Music);
+        // process is left running behind us. The direct stream has no internal timer;
+        // PacedPcmStream owns the 20 ms frame clock instead of the built-in buffered one.
+        await using var pcm = voice.CreateDirectPCMStream(AudioApplication.Music);
         var ffmpeg = StartFfmpeg(audioPath);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task? pump = null;
         try
         {
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var pump = ffmpeg.StandardOutput.BaseStream.CopyToAsync(pcm, lifetime.Token);
+            // Direct streams do not announce speaking the way the buffered stream did.
+            await voice.SetSpeakingAsync(true);
+            pump = PacedPcmStream.PumpAsync(ffmpeg.StandardOutput.BaseStream, pcm, lifetime.Token);
             await WaitForStreamAsync(pump, lifetime, ct);
         }
         finally
         {
+            // Stop the pump before touching ffmpeg or disposing pcm: a pump still writing
+            // into the opus encoder would race with stream teardown, and its failure would
+            // otherwise go unobserved.
+            await lifetime.CancelAsync();
             // ffmpeg has to be gone before the pcm stream is disposed below; a live
             // ffmpeg writing into a disposed stream is what used to hang playback.
             await StopFfmpegAsync(ffmpeg);
+            if (pump is not null)
+            {
+                try
+                {
+                    await pump;
+                }
+                catch (Exception)
+                {
+                    // Errors already surfaced through WaitForStreamAsync; Skip and teardown
+                    // cancellations are expected here.
+                }
+            }
+
+            // Best effort: clear the speaking flag on every exit path. A failure here
+            // must not turn a finished song into a reconnect or mask the real error.
+            try
+            {
+                await voice.SetSpeakingAsync(false);
+            }
+            catch (Exception)
+            {
+                // Connection is going away; nothing to clean up.
+            }
         }
     }
 
